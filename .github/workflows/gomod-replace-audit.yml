@@ -16,7 +16,11 @@ name: Go.mod Replace-Directive Audit
 #                           configured) page Slack via
 #                           `SLACK_SECURITY_WEBHOOK`.
 #   - fetch failures only:  rolling issue only, no Slack page.
-#   - audit did not finish: rolling issue only (counts and run link).
+#   - a step failed before classification finished: rolling issue
+#                           only (counts and run link). A cancelled or
+#                           timed-out run is not reported this way.
+#   - ACCEPT_PUBLIC_ONLY_AUDIT=true: covers only the repos the token can
+#                           read, so a clean result is partial.
 #   Same-path version pins and allowlisted hosts trigger nothing.
 #
 # Humans drive close/reopen of the rolling issue so triage state survives
@@ -447,7 +451,10 @@ jobs:
         # link only — never repo names, paths or go.mod lines, which
         # would expose private repos. Details live in the run artifact
         # and the Slack page.
-        if: steps.audit.outputs.suspicious != '0' || steps.audit.outputs.fetch_failures != '0'
+        #
+        # always() + audit outcome, not the implicit success(): a failed
+        # artifact upload must not stop the issue update.
+        if: always() && !cancelled() && steps.audit.outcome == 'success' && (steps.audit.outputs.suspicious != '0' || steps.audit.outputs.fetch_failures != '0')
         shell: bash
         env:
           SUSPICIOUS: ${{ steps.audit.outputs.suspicious }}
@@ -618,7 +625,10 @@ jobs:
               -D /tmp/slack.headers \
               -o /tmp/slack.out \
               -w '%{http_code}' \
-              "$SLACK_SECURITY_WEBHOOK" || echo 000)"
+              "$SLACK_SECURITY_WEBHOOK" || true)"
+            # On a connection failure curl already prints 000 via -w;
+            # appending another 000 would give 000000 and skip the retry.
+            [ -n "$http_code" ] || http_code=000
             if [ "$http_code" = "200" ]; then
               break
             fi

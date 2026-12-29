@@ -35,7 +35,10 @@ Linear: [DEVOP-617](https://linear.app/alloralabs/issue/DEVOP-617)
 > - The workflow's class names differ from the labels in the
 >   classification key below. It emits `legitimate-allowlisted-host`,
 >   `legitimate-version-pin`, `legitimate-local-relative`,
->   `investigate-absolute` and `SUSPICIOUS`.
+>   `investigate-absolute` and `SUSPICIOUS`. The key has no entry for
+>   `legitimate-local-relative`: a replace whose target is `.`, `..`, or
+>   a path starting with `./` or `../`, which points inside the
+>   checked-out tree.
 > - gopkg.in is trusted only for single-segment `gopkg.in/<pkg>.vN`
 >   paths, because `gopkg.in/<user>/...` can be published by anyone.
 >
