@@ -512,8 +512,9 @@ jobs:
 
       - name: Report incomplete audit on the rolling issue
         # A weekly security control must not go quiet when it breaks.
-        # If any step before the audit finished failed (scope probe,
-        # enumeration, rate limit, timeout), say so on the rolling issue.
+        # If a step failed before the audit finished (scope probe,
+        # enumeration, rate limit), say so on the rolling issue. A
+        # cancelled or timed-out run does not reach this step.
         # Counts and run link only: this repo is public.
         if: failure() && steps.audit.outcome != 'success'
         shell: bash
