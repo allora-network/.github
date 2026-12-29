@@ -37,8 +37,9 @@ Linear: [DEVOP-617](https://linear.app/alloralabs/issue/DEVOP-617)
 >   `legitimate-version-pin`, `legitimate-local-relative`,
 >   `investigate-absolute` and `SUSPICIOUS`. The key has no entry for
 >   `legitimate-local-relative`: a replace whose target is `.`, `..`, or
->   a path starting with `./` or `../`, which points inside the
->   checked-out tree.
+>   a path starting with `./` or `../`. This is a syntax check only. The
+>   audit does not check where the path resolves, and a `../` path can
+>   point outside the repo.
 > - gopkg.in is trusted only for single-segment `gopkg.in/<pkg>.vN`
 >   paths, because `gopkg.in/<user>/...` can be published by anyone.
 >

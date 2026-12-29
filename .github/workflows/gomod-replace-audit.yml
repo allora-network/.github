@@ -52,6 +52,9 @@ jobs:
     timeout-minutes: 30
     env:
       ORG: allora-network
+      # gh issue commands target this repo explicitly, so no checkout is
+      # needed (nothing in this job reads repo files).
+      GH_REPO: ${{ github.repository }}
       ROLLING_LABEL: gomod-replace-audit
       # Canonical trusted-host allowlist. MUST match
       # scripts/shai-hulud-ioc-sweep.sh#GO_TRUSTED_HOSTS (added by the
@@ -81,15 +84,6 @@ jobs:
       ACCEPT_PUBLIC_ONLY_AUDIT: ${{ vars.ACCEPT_PUBLIC_ONLY_AUDIT || 'false' }}
 
     steps:
-      - name: Checkout .github repo (gh issue commands resolve the repo from its git remote)
-        # SHA pin: actions/checkout v4.2.2 (Oct 2024). Matches the pin
-        # used by .github/workflows/shai-hulud-sweep.yml (DEVOP-560,
-        # still-unmerged .github PR #8) and
-        # ci-workflows-private hardened reusable workflows.
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
       - name: Verify required tools
         shell: bash
         run: |
