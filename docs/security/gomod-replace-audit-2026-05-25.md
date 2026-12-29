@@ -19,6 +19,26 @@ Linear: [DEVOP-617](https://linear.app/alloralabs/issue/DEVOP-617)
 > - The cross-pipeline follow-up tickets DEVOP-632, DEVOP-633 and
 >   DEVOP-634 were cancelled on 2026-10-12 (see that section below).
 >
+> Changes to the workflow since this report was written:
+>
+> - It now finds go.mod files by walking each repo's git tree instead of
+>   code search, which did not index forks or some archived repos. A
+>   local dry run on 2026-12-28 found 43 go.mod files in 31 repos, against
+>   the 12 in 11 repos listed below.
+> - That dry run classed 7 replace directives in 5 repos SUSPICIOUS. They
+>   are path redirects (mostly the usual Cosmos
+>   `github.com/gogo/protobuf => github.com/regen-network/protobuf`) in
+>   repos code search never returned, so this report never covered them.
+>   They need triage on the first scheduled run.
+> - Recommendation 2's same-path distinction is in place: the workflow
+>   classes those rows `legitimate-version-pin`.
+> - The workflow's class names differ from the labels in the
+>   classification key below. It emits `legitimate-allowlisted-host`,
+>   `legitimate-version-pin`, `legitimate-local-relative`,
+>   `investigate-absolute` and `SUSPICIOUS`.
+> - gopkg.in is trusted only for single-segment `gopkg.in/<pkg>.vN`
+>   paths, because `gopkg.in/<user>/...` can be published by anyone.
+>
 > For the most recent manual check, see the 2026-10-12 re-read recorded
 > on DEVOP-617. References in this report to
 > `scripts/shai-hulud-ioc-sweep.sh` and

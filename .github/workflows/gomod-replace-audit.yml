@@ -10,10 +10,14 @@ name: Go.mod Replace-Directive Audit
 # go.mod can silently redirect a legitimate import to an attacker fork).
 #
 # Outputs:
-#   - clean run:           no-op (no issue update, no Slack page).
-#   - non-allowlisted hit: append to / open rolling issue labelled
-#                          `gomod-replace-audit` and (if configured)
-#                          page Slack via `SLACK_SECURITY_WEBHOOK`.
+#   - clean run:            no-op (no issue update, no Slack page).
+#   - SUSPICIOUS or absolute-path replace: append to / open the rolling
+#                           issue labelled `gomod-replace-audit` and (if
+#                           configured) page Slack via
+#                           `SLACK_SECURITY_WEBHOOK`.
+#   - fetch failures only:  rolling issue only, no Slack page.
+#   - audit did not finish: rolling issue only (counts and run link).
+#   Same-path version pins and allowlisted hosts trigger nothing.
 #
 # Humans drive close/reopen of the rolling issue so triage state survives
 # weekly runs.
@@ -51,7 +55,11 @@ jobs:
       # shai-hulud-defense REFERENCE.md §Go specifics — keep in lockstep.
       # Boundary `(/|$)` prevents lookalike paths (e.g.
       # `github.com/cosmosmalicious/...` matching `github.com/cosmos`).
-      GO_TRUSTED_HOSTS_RE: 'github\.com/(allora-network|cosmos|ethereum|fluxcd)|gopkg\.in|google\.golang\.org|go\.uber\.org|go\.opentelemetry\.io|k8s\.io|sigs\.k8s\.io'
+      # gopkg.in is limited to single-segment `gopkg.in/<pkg>.vN` paths.
+      # `gopkg.in/<user>/<pkg>.vN` serves github.com/<user>/<pkg>, so
+      # anyone can publish there and it must not be trusted. This is
+      # stricter than the `gopkg\.in` entry in PR #8's list.
+      GO_TRUSTED_HOSTS_RE: 'github\.com/(allora-network|cosmos|ethereum|fluxcd)|gopkg\.in/[^/]+\.v[0-9]+|google\.golang\.org|go\.uber\.org|go\.opentelemetry\.io|k8s\.io|sigs\.k8s\.io'
       # Prefer a dedicated org-read PAT/App token when provisioned —
       # required to enumerate private repos. Falls back to the workflow's
       # default GITHUB_TOKEN, which cannot see private repos outside
@@ -69,7 +77,7 @@ jobs:
       ACCEPT_PUBLIC_ONLY_AUDIT: ${{ vars.ACCEPT_PUBLIC_ONLY_AUDIT || 'false' }}
 
     steps:
-      - name: Checkout .github repo (allowlist is sourced from env above)
+      - name: Checkout .github repo (gh issue commands resolve the repo from its git remote)
         # SHA pin: actions/checkout v4.2.2 (Oct 2024). Matches the pin
         # used by .github/workflows/shai-hulud-sweep.yml (DEVOP-560,
         # still-unmerged .github PR #8) and
@@ -148,83 +156,88 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$OUTPUT_DIR"
-          # Sharded per-repo enumeration replaces the previous org-wide
-          # `gh search code` call for three reasons:
-          #   (a) code-search API hard-caps at 1000 results; REST
-          #       pagination cannot pass that ceiling.
-          #   (b) `incomplete_results` (server-side timeout) is invisible
-          #       to `gh search code --json` — a timed-out partial result
-          #       set is indistinguishable from complete (false-clean).
-          #   (c) sharding keeps every query far under the cap and exposes
-          #       `incomplete_results` per shard via `gh api` (fail-
-          #       closed).
-          # The org repos endpoint is fully paginated with no result
-          # ceiling. Forks are excluded for parity with code-search
-          # defaults (`fork:true` not requested). Archived repos stay
-          # (code search indexes them).
+          # Walk each repo's default-branch tree (git trees API, recursive)
+          # and keep every path ending in go.mod. Code search was used
+          # before, but it does not index forks or some other repos and
+          # returns zero hits for them, which reads as "no go.mod" and
+          # false-cleans the repo. The trees API sees every repo the token
+          # can read, uses the core rate limit (5000/h) instead of code
+          # search's 30/min, and reports `truncated` when a tree is too
+          # large to list in one response; we fail closed on that.
+          #
+          # Forks are included: an org-owned fork can be built and
+          # depended on like any other repo. Archived repos are included.
+          #
+          # This repo is public, so logs name repos by index only.
           echo "::group::Enumerate org repos"
           gh api "orgs/$ORG/repos?per_page=100" --paginate \
-            --jq '.[] | select(.fork | not) | .full_name' \
+            --jq '.[].full_name' \
             > "$OUTPUT_DIR/repos.txt"
           repo_count="$(wc -l < "$OUTPUT_DIR/repos.txt" | tr -d ' ')"
-          echo "Resolved $repo_count non-fork repos."
+          echo "Resolved $repo_count repos."
           echo "::endgroup::"
           : > "$OUTPUT_DIR/paths-raw.tsv"
-          # Code search is rate-limited at 30 req/min authenticated.
-          # 2.5s paces under the cap with margin over the 2s floor.
+          idx=0
+          empty=0
           while IFS= read -r repo || [ -n "$repo" ]; do
             [ -z "$repo" ] && continue
-            # Bounded retry (3 attempts, fixed backoff 5s/15s/45s):
-            # `gh api` does not surface Retry-After cleanly to shell; a
-            # persistent failure aborts loudly rather than false-cleaning.
+            idx=$((idx + 1))
+            # Bounded retry (3 attempts, backoff 5s/15s). A persistent
+            # failure aborts loudly rather than false-cleaning.
             ok=0
             attempt=0
             max_attempts=3
-            delays=(5 15 45)
+            delays=(5 15)
             while [ "$attempt" -lt "$max_attempts" ]; do
               attempt=$((attempt + 1))
-              if gh api "search/code?q=repo:${repo}+filename:go.mod&per_page=100" \
-                   > "$OUTPUT_DIR/shard.json" 2>"$OUTPUT_DIR/shard.err"; then
+              if gh api "repos/${repo}/git/trees/HEAD?recursive=1" \
+                   > "$OUTPUT_DIR/tree.json" 2>"$OUTPUT_DIR/tree.err"; then
                 ok=1
                 break
               fi
-              # No sleep after the final attempt — fall through to the
-              # loud abort below instead of idling 45s on a dead shard.
+              # An empty repo (no commits) has no tree: HTTP 409. Nothing
+              # to audit there.
+              if grep -q 'HTTP 409' "$OUTPUT_DIR/tree.err"; then
+                ok=2
+                break
+              fi
+              # A repo whose commits hold only the empty tree returns 404
+              # for the tree. Count it as empty only if the root contents
+              # listing confirms zero entries; any other 404 (e.g. no
+              # read access) still fails closed below.
+              if grep -q 'HTTP 404' "$OUTPUT_DIR/tree.err" \
+                 && [ "$(gh api "repos/${repo}/contents/" --jq 'length' 2>/dev/null || true)" = "0" ]; then
+                ok=2
+                break
+              fi
               if [ "$attempt" -ge "$max_attempts" ]; then
                 break
               fi
               sleep_for="${delays[$((attempt - 1))]}"
-              echo "::warning::Search shard $repo attempt $attempt/$max_attempts failed; retrying in ${sleep_for}s."
+              echo "::warning::Tree fetch for repo #$idx attempt $attempt/$max_attempts failed ($(grep -o 'HTTP [0-9]*' "$OUTPUT_DIR/tree.err" | head -1 || true)); retrying in ${sleep_for}s."
               sleep "$sleep_for"
             done
+            if [ "$ok" -eq 2 ]; then
+              empty=$((empty + 1))
+              continue
+            fi
             if [ "$ok" -ne 1 ]; then
-              echo "::error::Search shard $repo failed after $max_attempts attempts: $(head -c 300 "$OUTPUT_DIR/shard.err" 2>/dev/null || true)"
+              echo "::error::Tree fetch for repo #$idx of $repo_count failed after $max_attempts attempts ($(grep -o 'HTTP [0-9]*' "$OUTPUT_DIR/tree.err" | head -1 || true)). Aborting rather than reporting a partial audit."
               exit 1
             fi
-            # Fail closed on server-side timeout (incomplete_results=true).
-            if [ "$(jq -r '.incomplete_results' "$OUTPUT_DIR/shard.json")" = "true" ]; then
-              echo "::error::Search shard $repo: code-search server-side timeout (incomplete_results=true). Re-run; persistent timeouts need a narrower shard."
-              exit 1
-            fi
-            # Fail closed on single-page overflow (per_page=100 is the
-            # API max). Realistically never fires (monorepo with 100+
-            # go.mod files); tripwire guard.
-            if [ "$(jq -r '.total_count // 0' "$OUTPUT_DIR/shard.json")" -gt 100 ]; then
-              echo "::error::Search shard $repo: total_count > 100 (one-page overflow). Switch this shard to paginated fetch."
+            if [ "$(jq -r '.truncated' "$OUTPUT_DIR/tree.json")" = "true" ]; then
+              echo "::error::Tree for repo #$idx of $repo_count is truncated (too many entries for one response). Aborting rather than reporting a partial audit."
               exit 1
             fi
             jq -r --arg repo "$repo" \
-              '.items[] | "\($repo)\t\(.path)"' \
-              "$OUTPUT_DIR/shard.json" >> "$OUTPUT_DIR/paths-raw.tsv"
-            rm -f "$OUTPUT_DIR/shard.json" "$OUTPUT_DIR/shard.err"
-            sleep 2.5
+              '.tree[] | select(.type == "blob") | .path
+               | select(test("(^|/)go\\.mod$")) | "\($repo)\t\(.)"' \
+              "$OUTPUT_DIR/tree.json" >> "$OUTPUT_DIR/paths-raw.tsv"
+            rm -f "$OUTPUT_DIR/tree.json" "$OUTPUT_DIR/tree.err"
           done < "$OUTPUT_DIR/repos.txt"
-          # Some repos have multiple go.mod files (monorepo sub-modules);
-          # dedup on the `repo<TAB>path` pair, not on `repo` alone.
           sort -u "$OUTPUT_DIR/paths-raw.tsv" > "$OUTPUT_DIR/paths.tsv"
-          raw_count="$(wc -l < "$OUTPUT_DIR/paths-raw.tsv" | tr -d ' ')"
           count="$(wc -l < "$OUTPUT_DIR/paths.tsv" | tr -d ' ')"
-          echo "Discovered $count unique <repo,path> tuples ($raw_count raw hits across $repo_count shards)."
+          echo "Discovered $count go.mod files across $repo_count repos ($empty empty repos skipped)."
           {
             echo "paths_file=$OUTPUT_DIR/paths.tsv"
             echo "output_dir=$OUTPUT_DIR"
@@ -496,6 +509,41 @@ jobs:
               --body-file /tmp/audit-comment.md
           fi
 
+      - name: Report incomplete audit on the rolling issue
+        # A weekly security control must not go quiet when it breaks.
+        # If any step before the audit finished failed (scope probe,
+        # enumeration, rate limit, timeout), say so on the rolling issue.
+        # Counts and run link only: this repo is public.
+        if: failure() && steps.audit.outcome != 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "### Audit did not complete — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo
+            echo "No go.mod files were classified in this run, so it is not a clean result."
+            echo "- **Run:** $run_url"
+            echo "- **Trigger:** \`${GITHUB_EVENT_NAME}\`"
+            echo
+            echo "Check the failed step in the run log. A failure in \"Probe token scope\" means GH_ORG_READ_TOKEN is missing or cannot see every private repo."
+          } > /tmp/audit-incomplete.md
+          existing="$(gh issue list \
+            --search "label:\"$ROLLING_LABEL\" state:open sort:created-asc" \
+            --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file /tmp/audit-incomplete.md
+          else
+            gh label create "$ROLLING_LABEL" \
+              --description "Weekly go.mod replace-directive audit findings (DEVOP-617)" \
+              --color D93F0B --force >/dev/null 2>&1 || true
+            gh issue create --label "$ROLLING_LABEL" \
+              --title "[gomod-replace-audit] rolling findings — $(date -u +%Y-%m)" \
+              --body-file /tmp/audit-incomplete.md
+          fi
+
       - name: Page Slack on SUSPICIOUS findings
         # Only SUSPICIOUS findings page Slack. Fetch failures only
         # update the rolling issue — those are worth review but not
@@ -582,7 +630,9 @@ jobs:
               break
             fi
             sleep_for="${delays[$((attempt - 1))]}"
-            retry_after="$(awk 'BEGIN{IGNORECASE=1} /^Retry-After:/ {gsub(/[\r\n]/,"",$2); print $2; exit}' /tmp/slack.headers 2>/dev/null || true)"
+            # grep -i, not awk IGNORECASE: the runner's awk may be mawk,
+            # and HTTP/2 header names arrive lowercase.
+            retry_after="$(grep -i -m1 '^retry-after:' /tmp/slack.headers 2>/dev/null | tr -dc '0-9' || true)"
             if [ "$http_code" = "429" ] && [ -n "$retry_after" ] && [ "$retry_after" -gt "$sleep_for" ] 2>/dev/null; then
               sleep_for="$retry_after"
             fi

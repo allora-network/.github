@@ -8,19 +8,23 @@ Detect attacker-fork redirects in any allora-network Go module's
 
 ## Deliverables
 1. `.github/workflows/gomod-replace-audit.yml` — weekly + manual-dispatch
-   org sweep. Enumerates every `go.mod` via per-repo sharded `gh api search/code`, fetches each
-   from its default branch, runs the awk extractor from
+   org sweep. Enumerates every `go.mod` by walking each repo's
+   default-branch tree (git trees API), fetches each from its default
+   branch, runs the awk extractor from
    `shai-hulud-defense/REFERENCE.md` (covers single-line + `replace (...)`
-   blocks), and filters against the trusted-host allowlist. Non-allowlisted
-   RHS → rolling GitHub Issue (label `gomod-replace-audit`) + Slack page on
-   IOC-grade findings. Distinct label from DEVOP-560's `shai-hulud-sweep`
+   blocks), and classifies each RHS. SUSPICIOUS (non-allowlisted host and
+   a different module path) or absolute-path RHS → rolling GitHub Issue
+   (label `gomod-replace-audit`) + Slack page. Fetch failures and runs
+   that do not finish → rolling issue only. Distinct label from DEVOP-560's `shai-hulud-sweep`
    so the two pipelines don't collide.
 2. `docs/security/gomod-replace-audit-2026-05-25.md` — initial point-in-time
    audit report: every `replace` directive in the org today, classified.
 
 ## Scope notes
-- Uses the same canonical allowlist as REFERENCE.md and
-  `scripts/shai-hulud-ioc-sweep.sh` (`GO_TRUSTED_HOSTS` default).
+- Uses the canonical allowlist from REFERENCE.md and
+  `scripts/shai-hulud-ioc-sweep.sh` (`GO_TRUSTED_HOSTS` default, added by
+  the unmerged .github PR #8), except that gopkg.in is limited to
+  single-segment `gopkg.in/<pkg>.vN` paths.
 - The sweep script's `go_suspicious_replace` rule already covers this
   detection on cloned-repo workspaces; this workflow adds a lighter-weight
   no-clone pass via the Contents API so it can scale to all org repos
