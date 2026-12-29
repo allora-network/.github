@@ -3,6 +3,28 @@
 Linear: [DEVOP-617](https://linear.app/alloralabs/issue/DEVOP-617)
 (Shai-Hulud Go-side defense layer)
 
+> **Note added 2026-12-28: this is a point-in-time record.** The tables
+> below describe the org as of 2026-05-25 and have not been rewritten.
+> What has changed since then:
+>
+> - `forge-v2/backend/go.mod`: both replace directives (findings #5 and
+>   #6) were removed in forge-v2 PR #105 (merged 2026-06-24).
+> - `allora-sdk-go/go.mod`: the pins moved to `cosmos-sdk v0.50.15` and
+>   `cometbft v0.38.26` (findings #3 and #4 listed v0.50.13 and v0.38.17).
+> - `allora-chain/go.mod`: gained
+>   `github.com/cosmos/iavl => github.com/allora-network/iavl v1.2.6-allora.1`
+>   in allora-chain PR #980 (merged 2026-08-13). The RHS is on the
+>   allowlisted `github.com/allora-network` host, so the workflow classes
+>   it `legitimate-allowlisted-host`.
+> - The cross-pipeline follow-up tickets DEVOP-632, DEVOP-633 and
+>   DEVOP-634 were cancelled on 2026-10-12 (see that section below).
+>
+> For the most recent manual check, see the 2026-10-12 re-read recorded
+> on DEVOP-617. References in this report to
+> `scripts/shai-hulud-ioc-sweep.sh` and
+> `.github/workflows/shai-hulud-sweep.yml` point at files added by
+> allora-network/.github PR #8 (DEVOP-560), which has not been merged.
+
 ## Method
 
 1. Enumerated every Go module in the `allora-network` org via
@@ -105,6 +127,10 @@ The following items surfaced during PR #9 ce-code-review require touching
 the sibling DEVOP-560 PR's files (`scripts/shai-hulud-ioc-sweep.sh`,
 `shai-hulud-defense/REFERENCE.md`) or adding new test infrastructure.
 Tracking here so they don't fall off the radar:
+
+> **Status as of 2026-12-28:** these items were filed as DEVOP-632,
+> DEVOP-633 and DEVOP-634. All three were cancelled on 2026-10-12, so
+> none of them is being worked. The list stays here as a record.
 
 - **Extract `GO_TRUSTED_HOSTS_RE` to a single committed text file**
   (e.g. `.github/security/go-trusted-hosts.regex`) so the workflow,
