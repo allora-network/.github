@@ -1,6 +1,6 @@
 # Tabletop exercise: `eliza-allora-plugin` poisoned publish
 
-**Scheduled for:** TBD — first available 90-minute slot in 2026 Q1.
+**Scheduled for:** TBD — first available 90-minute slot in 2027 Q1.
 Facilitator (a DevOps engineer who is **not** the current on-call —
 typically the runbook author or last quarter's facilitator) schedules
 and announces in `#security-alerts` at least 2 weeks before. The
@@ -19,7 +19,7 @@ DEVOP-571; this link resolves once both PRs merge.)
 ## 1. Pre-exercise setup (facilitator, day-of)
 
 - [ ] Confirm attendance per [§3 Roles](#3-roles-pre-assigned).
-- [ ] Spin up an isolated Slack channel `#tabletop-2026-q1` (invite-only).
+- [ ] Spin up an isolated Slack channel `#tabletop-2027-q1` (invite-only).
 - [ ] Pin this document to the channel.
 - [ ] Have a stopwatch ready for the time-to-clean-republish target (<30 min).
 - [ ] Have the runbook open in a second tab — participants will reference
@@ -52,7 +52,7 @@ DEVOP-571; this link resolves once both PRs merge.)
 > bot posted in `#security-alerts`. **You are arriving at your laptop
 > with a coffee and seeing the alert for the first time. Go.**
 
-The facilitator pastes the alert in `#tabletop-2026-q1` at T+0. The
+The facilitator pastes the alert in `#tabletop-2027-q1` at T+0. The
 exercise clock starts when the first participant types `ack`.
 
 ---
@@ -86,7 +86,7 @@ half-run it.
 
 ## 4. Phases (and what success looks like)
 
-Each phase is timed against the [SECURITY-RUNBOOK](../SECURITY-RUNBOOK.md)
+Each phase is timed against the [`SECURITY-RUNBOOK.md`](../SECURITY-RUNBOOK.md)
 section it exercises. The facilitator notes elapsed time as participants
 move into each phase. The 30-minute target covers Phases 1–4; Phases 5
 and 6 happen after the clock stops.
@@ -97,9 +97,9 @@ and 6 happen after the clock stops.
 T+0           Exercise clock starts on first `ack`.
 T+30          Clock stops at end of Phase 4 (clean-republish target).
 T+30 → T+60   Debrief (§5). Phase 5 token-rotation walk runs in
-              parallel with the debrief and concludes whenever the
-              rotation list is exhausted.
-after T+60    Phase 6 post-mortem draft, once Phase 5 is done.
+              parallel with the debrief and stops at T+60.
+T+60 → T+90   Phase 6 post-mortem draft. Any tokens still unrotated
+              at T+60 become follow-up tickets.
 ```
 
 **Sim-vs-real rule (every phase).** Read-only commands — `gh search`,
@@ -116,7 +116,7 @@ to sim and ask in channel.
 
 Runbook §1–2.
 
-- [ ] Lead acks the alert in `#tabletop-2026-q1` (this is the `ack`
+- [ ] Lead acks the alert in `#tabletop-2027-q1` (this is the `ack`
   that starts the clock for everyone else).
 - [ ] Lead walks the triage decision tree out loud, narrating each
   decision point. ("IOC match → did we publish? → yes → Scenario C.")
@@ -215,7 +215,7 @@ and the advisory + notification are out.
   new version *and* its non-collision rationale, that is the failure
   — do not prompt them.
 
-### Phase 5 — Token rotation (T+30 onward, runs in parallel with the debrief)
+### Phase 5 — Token rotation (T+30 to T+60, runs in parallel with the debrief)
 
 Runbook §7.
 
@@ -224,7 +224,7 @@ Runbook §7.
 - [ ] Communicator notes which tokens are migratable to OIDC Trusted
   Publishers (npm + PyPI) — files DEVOP-578 follow-up if not already.
 
-### Phase 6 — Post-mortem (after Phase 5)
+### Phase 6 — Post-mortem (T+60 to T+90)
 
 Runbook §1 close-out + general post-mortem template.
 
