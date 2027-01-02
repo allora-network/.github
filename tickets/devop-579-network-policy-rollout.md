@@ -18,12 +18,17 @@ NetworkPolicies are stateful (return traffic for an allowed connection is implic
   - Cilium: `cilium hubble enable` (and ensure flow retention covers 7 days; `hubble-relay` persists in-memory by default, so for the baseline window export to a sink the team can query later — Loki, S3, or BigQuery).
   - Calico OSS: verify the installed Calico version's `FelixConfiguration` schema before patching (for example `spec.flowLogsFileEnabled: true` and `flowLogsFileIncludeLabels: true` where supported). Felix writes per-node JSON flow logs under `/var/log/calico/flowlogs/`; ship those to the same sink as above. OSS file-based flow logs cover allow/deny actions only — for richer flow context, Calico Enterprise / Calico Cloud is required, otherwise prefer Cilium for baseline capture.
   - Antrea: enable the `FlowExporter` feature gate on the agent and run `flow-aggregator` to export to the sink.
-- [ ] Inventory `hostNetwork: true` pods across all 13 clusters by iterating every cluster context and recording the cluster name with each pod:
+- [ ] Inventory `hostNetwork: true` pods across all 13 clusters by iterating every cluster context with `set -euo pipefail` (fail closed if any context is unreachable or unauthorized) and recording the cluster name with each pod:
   ```bash
-  for ctx in $(kubectl config get-contexts -o name); do
-    kubectl --context "$ctx" get pods -A -o json \
+  set -euo pipefail
+  contexts="$(kubectl config get-contexts -o name)"
+  [ -n "$contexts" ] || { echo "no kubectl contexts found" >&2; exit 1; }
+  while IFS= read -r ctx; do
+    [ -n "$ctx" ] || continue
+    pods_json="$(kubectl --context "$ctx" get pods -A -o json)"
+    printf '%s\n' "$pods_json" \
       | jq -r --arg ctx "$ctx" '.items[] | select(.spec.hostNetwork == true) | "\($ctx)\t\(.metadata.namespace)/\(.metadata.name)"'
-  done
+  done <<< "$contexts"
   ```
   NetworkPolicy does not select host-network pods, so they keep unrestricted egress, including to cloud metadata. Migrate them to normal pod networking where possible; for the remainder, apply host-level egress controls (iptables/eBPF) or record each one as accepted residual risk with a compensating control. Carry the per-cluster inventory into Phase 1.
 - [ ] Record DNS tunneling as a residual risk. `egress-baseline-allow` permits 53/udp+tcp to kube-dns, so a compromised pod can encode data in queries for an attacker-controlled domain. The resolver sees only the cluster DNS service, so the suspect-destination review cannot catch this from destination IPs alone. Before enforcing beyond staging, either enable Cilium DNS-proxy inspection of query patterns or CoreDNS query-rate/response-size anomaly detection, or explicitly defer detection to DEVOP-570 (Falco) with the gap stated in the goal. The baseline DNS allow does not by itself close the C2 path.
@@ -60,19 +65,19 @@ For each `<cluster>/<namespace>` (gate: a full 7-day flow + DNS baseline must ex
 
 ## Phase 2 — Allowlist authoring (week 2, days 3–5)
 
-### NetworkPolicy naming convention (pinned — runbook depends on it)
+### NetworkPolicy naming and labeling convention (pinned — runbook depends on it)
 
-Every NetworkPolicy this rollout creates uses one of these exact `metadata.name` values, in the namespace it targets. The rollback runbook (Phase 3) and the Kyverno policies (Phase 4) depend on both these names and the policy specs, so deviations break both.
+Every policy this rollout creates uses these exact `metadata.name` patterns and ownership labels (`app.kubernetes.io/part-of: devop-579-netpol` and `netpol.allora.network/direction: egress|ingress`) in the namespace it targets. Because a Kubernetes `NetworkPolicy` has one `spec.podSelector` per object, per-workload allowlists are separate uniquely named objects (`egress-allow-<workload>`, `ingress-allow-<workload>`), never one shared policy with a namespace-wide selector. The rollback runbook (Phase 3) and Kyverno policies (Phase 4) depend on these names, labels, and policy specs.
 
 | Direction | File name | `metadata.name` | Purpose |
 |---|---|---|---|
 | Egress | `default-deny-egress.yaml` | `default-deny-egress` | Deny all egress (`podSelector: {}`, `policyTypes: [Egress]`, no `egress` rules) except the baseline allows in `egress-baseline-allow.yaml` and per-workload allows. |
 | Egress | `egress-baseline-allow.yaml` | `egress-baseline-allow` | Cluster-wide always-on allows: DNS to kube-dns / CoreDNS (53/udp, 53/tcp) scoped to the `kube-system` DNS pods. Pods inherit node clock sync, so NTP (123/udp) is omitted from baseline allows. |
-| Egress | `egress-allowlist.yaml` | `egress-allowlist` | Per-namespace workload-specific egress allows derived from Phase 1. Contains per-workload rules with explicit `spec.podSelector` (never a namespace-wide `podSelector: {}` blanket allow). |
-| Ingress | `default-deny-ingress.yaml` | `default-deny-ingress` | Deny all ingress (`podSelector: {}`, `policyTypes: [Ingress]`, no `ingress` rules) except the per-namespace allows in `ingress-allowlist.yaml`. |
-| Ingress | `ingress-allowlist.yaml` | `ingress-allowlist` | Per-namespace workload-specific ingress allows (ingress controller, documented same-namespace peers, explicit upstreams) with explicit `spec.podSelector`. |
+| Egress | `egress-allowlist.yaml` | `egress-allow-<workload>` (one object per workload or identical-egress group) | Per-workload egress allows derived from Phase 1. Each `NetworkPolicy` (or `CiliumNetworkPolicy`) object has its own specific `spec.podSelector` / `endpointSelector` and the rollout ownership + direction labels (never a namespace-wide `podSelector: {}` blanket allow). |
+| Ingress | `default-deny-ingress.yaml` | `default-deny-ingress` | Deny all ingress (`podSelector: {}`, `policyTypes: [Ingress]`, no `ingress` rules) except the per-workload allows in `ingress-allowlist.yaml`. |
+| Ingress | `ingress-allowlist.yaml` | `ingress-allow-<workload>` (one object per workload or identical-ingress group) | Per-workload ingress allows (ingress controller, documented same-namespace peers, explicit upstreams), each with its own specific `spec.podSelector` and rollout ownership + direction labels. |
 
-Per namespace, write the two egress files (`default-deny-egress.yaml` plus `egress-allowlist.yaml`) under `network-policies/<cluster>/<namespace>/`. The baseline-allow policy is generated from a single template applied to every namespace; do not hand-author it per-namespace.
+Per namespace, write the egress files (`default-deny-egress.yaml` plus `egress-allowlist.yaml` containing one uniquely named policy object per workload) under `network-policies/<cluster>/<namespace>/`. The baseline-allow policy is generated from a single template applied to every namespace; do not hand-author it per-namespace. Any cluster-scoped CNI policy created by this rollout (if used) must carry the same `app.kubernetes.io/part-of: devop-579-netpol` and `netpol.allora.network/direction` labels.
 
 ### Patterns derived from Phase 1
 
@@ -125,15 +130,34 @@ There are two emergency-rollback shapes; pick the one that matches the failure m
   EOF
   ```
   Roll the override back with `kubectl delete networkpolicy emergency-allow-all-egress -n <ns>` once the underlying allowlist is fixed (post-rollback re-apply SLA: within 24 hours of incident close, tracked by an incident follow-up ticket).
-- **Policy framework itself is broken (Calico/Cilium misbehaving, garbage allowlist deployed cluster-wide, etc.):** first suspend the owning Flux `Kustomization` so Flux does not immediately reconcile the deleted policies back, then remove *every* egress policy in the namespace (standard `NetworkPolicy` plus any CNI-specific `CiliumNetworkPolicy` / Calico policies) so no policy selects the pod and isolation drops:
+- **Policy framework itself is broken (Calico/Cilium misbehaving, garbage allowlist deployed cluster-wide, etc.):** before deleting policies, stop **both** GitOps and Kyverno reconciliation so neither Flux nor the Phase 4 Kyverno `generate` (`synchronize: true`) rule recreates the deleted deny policies:
+  1. Suspend the owning Flux `Kustomization`.
+  2. Exempt the affected namespace from the Kyverno `generate-default-deny` `ClusterPolicy` (label the namespace with the policy's documented break-glass exclusion label, e.g., `netpol.allora.network/rollback-exempt=true`, or pause the Kyverno generate policy if cluster-wide).
+  3. Delete **only** the rollout-owned egress policies selecting the affected namespace/workload across standard Kubernetes `NetworkPolicy` and every enabled CNI policy CRD (both namespace-scoped and cluster-scoped), filtered by the rollout ownership and direction labels (`app.kubernetes.io/part-of=devop-579-netpol,netpol.allora.network/direction=egress`) so unrelated ingress or third-party security policies stay intact. Then inspect any remaining cluster-scoped CNI policies selecting the namespace before closing the mitigation:
   ```bash
+  # 1. Stop Flux and Kyverno from immediately recreating deleted deny policies
   flux suspend kustomization <network-policies-kustomization> -n flux-system
-  kubectl get networkpolicy -n <ns> -o name \
-    | xargs -r -n1 -I{} sh -c 'kubectl get -n <ns> {} -o jsonpath="{.spec.policyTypes}" | grep -q Egress && kubectl delete -n <ns> {}'
-  # On Cilium clusters, also remove any CiliumNetworkPolicy objects selecting pods in <ns>:
-  # kubectl get ciliumnetworkpolicy -n <ns> -o name | xargs -r kubectl delete -n <ns>
+  kubectl label namespace <ns> netpol.allora.network/rollback-exempt=true --overwrite
+
+  # 2. Remove rollout-owned egress NetworkPolicies in <ns>
+  kubectl delete networkpolicy -n <ns> \
+    -l app.kubernetes.io/part-of=devop-579-netpol,netpol.allora.network/direction=egress
+
+  # 3. On Cilium clusters: remove rollout-owned egress CiliumNetworkPolicies in <ns>
+  #    and check/scope any cluster-wide CiliumClusterwideNetworkPolicy selecting <ns>
+  kubectl delete ciliumnetworkpolicy -n <ns> \
+    -l app.kubernetes.io/part-of=devop-579-netpol,netpol.allora.network/direction=egress
+  kubectl get ciliumclusterwidenetworkpolicy -l app.kubernetes.io/part-of=devop-579-netpol,netpol.allora.network/direction=egress -o name
+
+  # 4. On Calico clusters (if Calico CRDs are used): remove rollout-owned egress
+  #    Calico NetworkPolicies in <ns> and inspect any matching GlobalNetworkPolicies
+  # kubectl delete networkpolicies.crd.projectcalico.org -n <ns> \
+  #   -l app.kubernetes.io/part-of=devop-579-netpol,netpol.allora.network/direction=egress
+  # kubectl get globalnetworkpolicies.crd.projectcalico.org \
+  #   -l app.kubernetes.io/part-of=devop-579-netpol,netpol.allora.network/direction=egress -o name
   ```
-  Use this only when the additive allow-all override above isn't restoring egress — it deletes the audit-relevant allowlists too. Once the incident is closed and Git source-of-truth is fixed, restore policies via `flux resume kustomization <network-policies-kustomization> -n flux-system` within the 24-hour re-apply SLA.
+  If a cluster-scoped policy (`CiliumClusterwideNetworkPolicy` or Calico `GlobalNetworkPolicy`) selects pods in `<ns>`, patch its selector to exclude `<ns>` (or remove that policy only if it is broken cluster-wide) rather than blindly deleting unrelated cluster security controls. Also check `kubectl get networkpolicy -n <ns>` for any unlabeled legacy egress policy selecting the affected pods.
+  Use this only when the additive allow-all override above isn't restoring egress — it deletes the audit-relevant allowlists too. Once the incident is closed and Git source-of-truth is fixed, remove the break-glass namespace label (`kubectl label namespace <ns> netpol.allora.network/rollback-exempt-`) and run `flux resume kustomization <network-policies-kustomization> -n flux-system` within the 24-hour re-apply SLA.
 
 Do **not** rely on `kubectl delete networkpolicy default-deny-egress -n <ns>` alone as the primary emergency action: per the isolation rule above, it does not restore egress for any pod that an `egress-allowlist` or `egress-baseline-allow` policy also selects, which is by design in this rollout's per-namespace layout.
 
@@ -145,9 +169,9 @@ The same logic applies to ingress (once Phase 3 has rolled the ingress cohort). 
 ## Phase 4 — Steady state
 
 - [ ] Add Kyverno policies (after DEVOP-588 lands) covering three layers (name-only admission matching on `Namespace` creation does not work because namespaces are admitted before their NetworkPolicies exist, and a policy named `default-deny-egress` could still contain allow-all rules):
-  1. **Generate** `default-deny-egress` and `default-deny-ingress` automatically whenever a new non-system namespace is created (`synchronize: true`).
+  1. **Generate** `default-deny-egress` and `default-deny-ingress` automatically whenever a new non-system namespace is created (`synchronize: true`), carrying the `app.kubernetes.io/part-of: devop-579-netpol` and direction labels and excluding namespaces with the break-glass label `netpol.allora.network/rollback-exempt=true` so emergency rollback is not fought by Kyverno.
   2. **Validate** any `default-deny-egress` or `default-deny-ingress` NetworkPolicy spec (`podSelector: {}`, expected `policyTypes`, and empty `egress`/`ingress` rule lists) so neither policy can be weakened in place.
-  3. **Background audit** all existing non-system namespaces periodically for presence and valid spec of both deny policies, alerting security/on-call if an emergency rollback leaves a namespace unprotected past the 24-hour re-apply SLA.
+  3. **Background audit** all existing non-system namespaces periodically for presence and valid spec of both deny policies (and for any lingering `netpol.allora.network/rollback-exempt=true` label), alerting security/on-call if an emergency rollback leaves a namespace unprotected past the 24-hour re-apply SLA.
 - [ ] Monthly review of `network-policies/discovery/<cluster>/<namespace>.md` for changes in legitimate egress (new vendor SaaS, etc.).
 - [ ] **Document the rollout and steady-state policies in `SECURITY-RUNBOOK.md`** (DEVOP-571): add a NetworkPolicy section covering (a) the default-deny model and the Kubernetes per-pod isolation rule that governs which rollback actually works (any policy with `policyTypes` including a given direction isolates the pod for that direction, and the union of allow rules across all selecting policies forms the entire allow set), (b) where the per-namespace allowlists live in this repo, (c) the rollback procedures from Phase 3 verbatim — the additive `emergency-allow-all-egress` / `emergency-allow-all-ingress` override as the primary action and the Flux-suspend + delete-all-egress / delete-all-ingress fallback (including CNI-specific policies) for framework-level failures, with explicit warning that `kubectl delete networkpolicy default-deny-egress` (or `-ingress`) alone does NOT fully restore traffic for pods also selected by `egress-allowlist` / `ingress-allowlist` / `egress-baseline-allow`, plus the 24-hour re-apply SLA, and (d) the on-call escalation path when a workload reports egress or ingress failures. Without this hook into the runbook, on-call has no reference for diagnosing "my pod can't reach X" pages once default-deny is org-wide.
 
@@ -176,8 +200,11 @@ For ingress, mirror Phases 0–4 above with these substitutions:
 - **Phase 2 (allowlist authoring)**: per `<cluster>/<namespace>`, write
   `network-policies/<cluster>/<namespace>/default-deny-ingress.yaml`
   (`metadata.name: default-deny-ingress`) plus
-  `ingress-allowlist.yaml` (`metadata.name: ingress-allowlist`). Both
-  names match the pinned convention in the egress Phase 2 table.
+  `ingress-allowlist.yaml` containing one uniquely named policy object
+  per workload (`metadata.name: ingress-allow-<workload>`), labeled with
+  `app.kubernetes.io/part-of: devop-579-netpol` and
+  `netpol.allora.network/direction: ingress`. Both match the pinned
+  convention in the egress Phase 2 table.
   Pattern: deny all inbound by default, allow from the ingress
   controller's pod selector, then explicit `(source, destination, port)`
   allow rules for documented same-namespace peers and legitimate
